@@ -57,17 +57,48 @@ def apply_interpolation(df: pd.DataFrame, method: str, num_points: int = 300, **
         if method == 'linear':
             y_new = np.interp(x_new, x, y)
             
+        elif method == 'quadratic':
+            # Interpolación cuadrática usando polyfit grado 2
+            if len(x) < 3:
+                y_new = np.interp(x_new, x, y)
+            else:
+                degree = min(2, len(x) - 1)
+                coeffs = np.polyfit(x, y, degree)
+                poly = np.poly1d(coeffs)
+                y_new = poly(x_new)
+                
+        elif method == 'cubic':
+            # Interpolación cúbica usando polyfit grado 3
+            if len(x) < 4:
+                degree = min(len(x) - 1, 2)
+                coeffs = np.polyfit(x, y, degree)
+                poly = np.poly1d(coeffs)
+                y_new = poly(x_new)
+            else:
+                # Usar spline cúbico por segmentos
+                y_new = cubic_spline_interpolation(x, y, x_new)
+            
+        elif method == 'spline':
+            # Spline suavizado
+            smoothing = kwargs.get('smoothing', 0.1)
+            y_new = smooth_spline_interpolation(x, y, x_new, smoothing)
+            
         elif method == 'polynomial':
             degree = min(kwargs.get('poly_degree', 3), len(x) - 1)
             coeffs = np.polyfit(x, y, degree)
             poly = np.poly1d(coeffs)
             y_new = poly(x_new)
+            
+        elif method == 'savgol':
+            # Filtro Savitzky-Golay
+            window = kwargs.get('window', 11)
+            poly_order = kwargs.get('poly_order', 2)
+            y_interp = np.interp(x_new, x, y)
+            y_new = savitzky_golay_filter(y_interp, window, poly_order)
         
         elif method == 'moving_average':
             window = kwargs.get('window', 5)
-            # Primero interpolar linealmente
             y_interp = np.interp(x_new, x, y)
-            # Aplicar media móvil
             y_new = np.convolve(y_interp, np.ones(window)/window, mode='same')
             
         else:
@@ -87,6 +118,143 @@ def apply_interpolation(df: pd.DataFrame, method: str, num_points: int = 300, **
             df.columns[1]: y_new
         })
 
+def cubic_spline_interpolation(x, y, x_new):
+    """Interpolación spline cúbico usando numpy"""
+    # Implementación simple de spline cúbico por segmentos
+    y_new = []
+    for xn in x_new:
+        # Encontrar segmento
+        idx = np.searchsorted(x, xn)
+        if idx == 0:
+            idx = 1
+        elif idx >= len(x):
+            idx = len(x) - 1
+        
+        # Usar interpolación cúbica local con 4 puntos cercanos
+        i_start = max(0, idx - 2)
+        i_end = min(len(x), idx + 2)
+        
+        x_local = x[i_start:i_end]
+        y_local = y[i_start:i_end]
+        
+        if len(x_local) >= 4:
+            coeffs = np.polyfit(x_local, y_local, 3)
+        elif len(x_local) >= 2:
+            coeffs = np.polyfit(x_local, y_local, len(x_local) - 1)
+        else:
+            coeffs = [y[idx]]
+        
+        poly = np.poly1d(coeffs)
+        y_new.append(poly(xn))
+    
+    return np.array(y_new)
+
+def smooth_spline_interpolation(x, y, x_new, smoothing=0.1):
+    """Spline suavizado usando regresión polinomial local"""
+    y_new = []
+    n = len(x)
+    
+    for xn in x_new:
+        # Calcular pesos basados en distancia
+        distances = np.abs(x - xn)
+        bandwidth = (x.max() - x.min()) * smoothing
+        weights = np.exp(-(distances ** 2) / (2 * bandwidth ** 2))
+        
+        # Normalizar pesos
+        weights = weights / (np.sum(weights) + 1e-10)
+        
+        # Regresión polinomial ponderada (grado 2)
+        try:
+            coeffs = np.polyfit(x, y, 2, w=weights)
+            poly = np.poly1d(coeffs)
+            y_new.append(poly(xn))
+        except:
+            # Fallback a interpolación lineal ponderada
+            y_new.append(np.sum(weights * y))
+    
+    return np.array(y_new)
+
+def savitzky_golay_filter(y, window_length, polyorder):
+    """Filtro Savitzky-Golay implementado con numpy"""
+    if window_length % 2 == 0:
+        window_length += 1
+    
+    if window_length > len(y):
+        window_length = len(y) if len(y) % 2 == 1 else len(y) - 1
+    
+    if window_length < 3:
+        return y
+    
+    half_window = window_length // 2
+    
+    # Crear matriz de Vandermonde para ajuste polinomial
+    y_smoothed = np.copy(y)
+    
+    for i in range(len(y)):
+        # Determinar ventana
+        start = max(0, i - half_window)
+        end = min(len(y), i + half_window + 1)
+        
+        # Ajustar polinomio en la ventana
+        x_window = np.arange(end - start)
+        y_window = y[start:end]
+        
+        if len(x_window) > polyorder:
+            coeffs = np.polyfit(x_window, y_window, polyorder)
+            poly = np.poly1d(coeffs)
+            # Evaluar en el punto central
+            center_idx = i - start
+            y_smoothed[i] = poly(center_idx)
+    
+    return y_smoothed
+
+def create_residuals_plot(original_df: pd.DataFrame, interpolated_df: pd.DataFrame):
+    """Crear gráfico de residuos"""
+    try:
+        import plotly.graph_objects as go
+        from plotly.subplots import make_subplots
+        
+        x_orig = original_df.iloc[:, 0].values
+        y_orig = original_df.iloc[:, 1].values
+        
+        x_interp = interpolated_df.iloc[:, 0].values
+        y_interp = interpolated_df.iloc[:, 1].values
+        
+        # Calcular residuos
+        y_predicted = np.interp(x_orig, x_interp, y_interp)
+        residuals = y_orig - y_predicted
+        
+        # Crear subplots
+        fig = make_subplots(
+            rows=1, cols=2,
+            subplot_titles=('Residuos vs X', 'Distribución de Residuos')
+        )
+        
+        # Residuos vs X
+        fig.add_trace(
+            go.Scatter(x=x_orig, y=residuals, mode='markers', name='Residuos',
+                      marker=dict(size=8, color='#1f77b4')),
+            row=1, col=1
+        )
+        fig.add_hline(y=0, line_dash="dash", line_color="red", row=1, col=1)
+        
+        # Histograma de residuos
+        fig.add_trace(
+            go.Histogram(x=residuals, name='Distribución', nbinsx=20,
+                        marker=dict(color='#1f77b4')),
+            row=1, col=2
+        )
+        
+        fig.update_layout(
+            height=300,
+            showlegend=False,
+            template="plotly_white"
+        )
+        
+        return fig
+    except:
+        return None
+
 def calculate_metrics(original_df: pd.DataFrame, interpolated_df: pd.DataFrame) -> Dict[str, float]:
     """Calcular métricas de calidad"""
     try:
@@ -99,17 +267,29 @@ def calculate_metrics(original_df: pd.DataFrame, interpolated_df: pd.DataFrame) 
         # Interpolar en puntos originales
         y_predicted = np.interp(x_orig, x_interp, y_interp)
         
-        # Métricas
+        # Métricas básicas
         mse = np.mean((y_orig - y_predicted) ** 2)
         rmse = np.sqrt(mse)
         mae = np.mean(np.abs(y_orig - y_predicted))
+        max_error = np.max(np.abs(y_orig - y_predicted))
+        
+        # R² Score (coeficiente de determinación)
+        ss_res = np.sum((y_orig - y_predicted) ** 2)
+        ss_tot = np.sum((y_orig - np.mean(y_orig)) ** 2)
+        r2 = 1 - (ss_res / (ss_tot + 1e-10))
+        
+        # MAPE (Mean Absolute Percentage Error)
+        mape = np.mean(np.abs((y_orig - y_predicted) / (np.abs(y_orig) + 1e-10))) * 100
         
         return {
+            'R² Score': float(r2),
             'RMSE': float(rmse),
             'MAE': float(mae),
+            'MAPE (%)': float(mape),
+            'Error Máximo': float(max_error),
             'Puntos': len(interpolated_df)
         }
-    except:
+    except Exception as e:
         return {}
 
 def main():
@@ -212,6 +392,23 @@ def show_main_interface():
 
 def show_visualization_tab():
     """Pestaña de visualización"""
+    
+    # Controles de visualización en expander
+    with st.expander("⚙️ Controles de Visualización", expanded=False):
+        col_a, col_b, col_c = st.columns(3)
+        
+        with col_a:
+            line_color = st.color_picker("Color de línea", "#1f77b4", key="viz_color")
+            line_width = st.slider("Grosor de línea", 1, 5, 2, key="viz_width")
+        
+        with col_b:
+            show_points = st.checkbox("Mostrar puntos", value=True, key="viz_points")
+            point_size = st.slider("Tamaño de puntos", 4, 16, 8, key="viz_psize")
+        
+        with col_c:
+            show_grid = st.checkbox("Mostrar cuadrícula", value=True, key="viz_grid")
+            plot_height = st.slider("Altura del gráfico", 400, 800, 500, 50, key="viz_height")
+    
     col1, col2 = st.columns([3, 1])
     
     with col1:
@@ -223,14 +420,16 @@ def show_visualization_tab():
         try:
             import plotly.graph_objects as go
             
+            mode = 'lines+markers' if show_points else 'lines'
+            
             fig = go.Figure()
             fig.add_trace(go.Scatter(
                 x=df.iloc[:, 0],
                 y=df.iloc[:, 1],
-                mode='lines+markers',
+                mode=mode,
                 name='Datos Originales',
-                line=dict(color='#1f77b4', width=2),
-                marker=dict(size=8)
+                line=dict(color=line_color, width=line_width),
+                marker=dict(size=point_size, color=line_color)
             ))
             
             fig.update_layout(
@@ -239,7 +438,10 @@ def show_visualization_tab():
                 yaxis_title=df.columns[1],
                 template="plotly_white",
                 hovermode='x unified',
-                height=500
+                height=plot_height,
+                showlegend=True,
+                xaxis=dict(showgrid=show_grid),
+                yaxis=dict(showgrid=show_grid)
             )
             
             st.plotly_chart(fig, use_container_width=True)
@@ -323,26 +525,43 @@ def show_interpolation_tab():
         
         methods = {
             'linear': 'Lineal',
-            'polynomial': 'Polinomial',
+            'quadratic': 'Cuadrática',
+            'cubic': 'Cúbica',
+            'spline': 'Spline Suavizado',
+            'polynomial': 'Polinomial (grado personalizable)',
+            'savgol': 'Savitzky-Golay',
             'moving_average': 'Media Móvil'
         }
         
         selected_methods = st.multiselect(
             "Métodos de interpolación",
             list(methods.keys()),
-            default=['linear', 'polynomial'],
+            default=['linear', 'cubic', 'spline'],
             format_func=lambda x: methods[x]
         )
         
-        # Parámetros específicos
+        st.divider()
+        st.subheader("🔧 Parámetros Específicos")
+        
+        # Parámetros por método
         poly_degree = 3
         window = 5
+        poly_order = 2
+        smoothing = 0.1
         
         if 'polynomial' in selected_methods:
-            poly_degree = st.slider("Grado polinomial", 2, 10, 3)
+            poly_degree = st.slider("Grado polinomial", 2, 10, 3, key="poly_deg")
         
         if 'moving_average' in selected_methods:
-            window = st.slider("Ventana media móvil", 3, 21, 5, 2)
+            window = st.slider("Ventana media móvil", 3, 21, 5, 2, key="ma_window")
+        
+        if 'savgol' in selected_methods:
+            st.markdown("**Filtro Savitzky-Golay:**")
+            window = st.slider("Ventana", 5, 51, 11, 2, key="sg_window")
+            poly_order = st.slider("Orden polinomial", 1, 5, 2, key="sg_order")
+        
+        if 'spline' in selected_methods:
+            smoothing = st.slider("Factor de suavizado spline", 0.01, 0.5, 0.1, 0.01, key="spline_smooth")
         
         if st.button("🚀 Calcular Interpolaciones", use_container_width=True):
             with st.spinner("Calculando..."):
@@ -353,7 +572,9 @@ def show_interpolation_tab():
                         method,
                         num_points,
                         poly_degree=poly_degree,
-                        window=window
+                        window=window,
+                        poly_order=poly_order,
+                        smoothing=smoothing
                     )
                 st.session_state.interpolation_results = results
                 st.success("✅ Interpolaciones completadas")
@@ -412,56 +633,141 @@ def show_comparison_tab():
         st.info("🎯 Realiza interpolaciones primero para ver comparaciones")
         return
     
-    # Tabla de métricas
-    metrics_data = []
-    for method, df_interp in st.session_state.interpolation_results.items():
-        metrics = calculate_metrics(st.session_state.current_df, df_interp)
-        metrics['Método'] = method.capitalize()
-        metrics_data.append(metrics)
+    # Crear tabs para diferentes vistas
+    comp_tabs = st.tabs(["📊 Tabla de Métricas", "🎨 Vista Galería", "🔍 Análisis Individual"])
     
-    if metrics_data:
-        metrics_df = pd.DataFrame(metrics_data)
-        st.dataframe(metrics_df, use_container_width=True)
-
-def show_export_tab():
-    """Pestaña de exportación"""
-    st.subheader("💾 Exportar Datos")
-    
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("📄 Datos Originales")
+    with comp_tabs[0]:
+        # Tabla de métricas
+        st.subheader("Comparación de Métricas")
+        metrics_data = []
+        for method, df_interp in st.session_state.interpolation_results.items():
+            metrics = calculate_metrics(st.session_state.current_df, df_interp)
+            metrics['Método'] = method.capitalize()
+            # Reordenar para poner Método primero
+            metrics = {'Método': metrics.pop('Método'), **metrics}
+            metrics_data.append(metrics)
         
-        csv = st.session_state.current_df.to_csv(index=False)
-        st.download_button(
-            label="📥 Descargar CSV",
-            data=csv,
-            file_name="datos_originales.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
+        if metrics_data:
+            metrics_df = pd.DataFrame(metrics_data)
+            st.dataframe(metrics_df, use_container_width=True)
+            
+            # Destacar el mejor método
+            if len(metrics_df) > 0 and 'R² Score' in metrics_df.columns:
+                best_idx = metrics_df['R² Score'].idxmax()
+                best_method = metrics_df.loc[best_idx, 'Método']
+                best_r2 = metrics_df.loc[best_idx, 'R² Score']
+                st.success(f"🏆 Mejor método (R² más alto): **{best_method}** (R² = {best_r2:.4f})")
     
-    with col2:
-        st.subheader("📊 Datos Interpolados")
+    with comp_tabs[1]:
+        # Vista galería - todos los métodos en grid
+        st.subheader("Vista Galería - Todos los Métodos")
         
-        if st.session_state.interpolation_results:
-            # Combinar todos los resultados
-            combined = st.session_state.current_df.copy()
-            combined['Tipo'] = 'Original'
+        try:
+            import plotly.graph_objects as go
+            from plotly.subplots import make_subplots
             
-            for method, df_interp in st.session_state.interpolation_results.items():
-                df_copy = df_interp.copy()
-                df_copy['Tipo'] = method.capitalize()
-                combined = pd.concat([combined, df_copy], ignore_index=True)
+            n_methods = len(st.session_state.interpolation_results)
+            n_cols = min(2, n_methods)
+            n_rows = (n_methods + n_cols - 1) // n_cols
             
-            csv = combined.to_csv(index=False)
-            st.download_button(
-                label="📥 Descargar Todos los Datos",
-                data=csv,
-                file_name="datos_completos.csv",
-                mime="text/csv",
-                use_container_width=True
+            method_names = {
+                'linear': 'Lineal', 'quadratic': 'Cuadrática', 'cubic': 'Cúbica',
+                'spline': 'Spline', 'polynomial': 'Polinomial',
+                'savgol': 'Savitzky-Golay', 'moving_average': 'Media Móvil'
+            }
+            
+            fig = make_subplots(
+                rows=n_rows, cols=n_cols,
+                subplot_titles=[method_names.get(m, m.capitalize()) 
+                               for m in st.session_state.interpolation_results.keys()]
             )
+            
+            for idx, (method, df_interp) in enumerate(st.session_state.interpolation_results.items()):
+                row = idx // n_cols + 1
+                col = idx % n_cols + 1
+                
+                # Datos originales
+                fig.add_trace(
+                    go.Scatter(
+                        x=st.session_state.current_df.iloc[:, 0],
+                        y=st.session_state.current_df.iloc[:, 1],
+                        mode='markers',
+                        name='Original',
+                        marker=dict(size=6, color='black'),
+                        showlegend=(idx == 0)
+                    ),
+                    row=row, col=col
+                )
+                
+                # Interpolación
+                fig.add_trace(
+                    go.Scatter(
+                        x=df_interp.iloc[:, 0],
+                        y=df_interp.iloc[:, 1],
+                        mode='lines',
+                        name=method_names.get(method, method),
+                        line=dict(width=2),
+                        showlegend=False
+                    ),
+                    row=row, col=col
+                )
+            
+            fig.update_layout(
+                height=300 * n_rows,
+                template="plotly_white",
+                showlegend=True
+            )
+            
+            st.plotly_chart(fig, use_container_width=True)
+            
+        except Exception as e:
+            st.error(f"Error al crear galería: {e}")
+    
+    with comp_tabs[2]:
+        # Análisis individual con residuos
+        st.subheader("Análisis Detallado por Método")
+        
+        method_names = {
+            'linear': 'Lineal', 'quadratic': 'Cuadrática', 'cubic': 'Cúbica',
+            'spline': 'Spline', 'polynomial': 'Polinomial',
+            'savgol': 'Savitzky-Golay', 'moving_average': 'Media Móvil'
+        }
+        
+        selected_method = st.selectbox(
+            "Seleccionar método para análisis",
+            list(st.session_state.interpolation_results.keys()),
+            format_func=lambda x: method_names.get(x, x.capitalize())
+        )
+        
+        if selected_method:
+            df_interp = st.session_state.interpolation_results[selected_method]
+            
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.markdown("**Métricas de Calidad**")
+                metrics = calculate_metrics(st.session_state.current_df, df_interp)
+                for key, value in metrics.items():
+                    if key != 'Puntos':
+                        if isinstance(value, float):
+                            st.metric(key, f"{value:.4f}")
+                        else:
+                            st.metric(key, value)
+            
+            with col2:
+                st.markdown("**Información del Método**")
+                st.metric("Puntos generados", len(df_interp))
+                st.metric("Puntos originales", len(st.session_state.current_df))
+                st.metric("Factor de densidad", f"{len(df_interp) / len(st.session_state.current_df):.1f}x")
+            
+            # Gráfico de residuos
+            st.markdown("**Análisis de Residuos**")
+            residuals_fig = create_residuals_plot(st.session_state.current_df, df_interp)
+            if residuals_fig:
+                st.plotly_chart(residuals_fig, use_container_width=True)
+            else:
+                st.info("No se pudo generar el gráfico de residuos")
+
 
 if __name__ == "__main__":
     main()
